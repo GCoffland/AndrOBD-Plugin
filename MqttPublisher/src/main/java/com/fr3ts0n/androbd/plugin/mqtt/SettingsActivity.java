@@ -2,12 +2,16 @@ package com.fr3ts0n.androbd.plugin.mqtt;
 
 
 import android.content.SharedPreferences;
+import android.graphics.Insets;
+import android.os.Build;
 import android.os.Bundle;
 import android.preference.MultiSelectListPreference;
 import android.preference.Preference;
 import android.preference.PreferenceActivity;
 import android.preference.PreferenceManager;
 import android.security.KeyChain;
+import android.view.View;
+import android.view.WindowInsets;
 
 import java.util.Arrays;
 import java.util.Comparator;
@@ -18,10 +22,33 @@ public class SettingsActivity extends PreferenceActivity
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         addPreferencesFromResource(R.xml.settings);
+        setupEdgeToEdgeInsets();
         // initialize data item selection
         initItemSelection();
         // initialize mTLS client certificate alias selection
         initMtlsCertSelection();
+    }
+
+    /**
+     * Apply system bar and display cutout insets only to the root container
+     * on edge-to-edge Android (targetSdk 36) without mutating child preference rows.
+     */
+    void setupEdgeToEdgeInsets()
+    {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+        {
+            View content = findViewById(android.R.id.content);
+            if (content != null)
+            {
+                content.setOnApplyWindowInsetsListener((v, insets) -> {
+                    Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    );
+                    v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                    return WindowInsets.CONSUMED;
+                });
+            }
+        }
     }
 
     /**

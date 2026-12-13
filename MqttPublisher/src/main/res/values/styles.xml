@@ -1,0 +1,9 @@
+<resources>
+    <!-- Override library themes so android:fitsSystemWindows is not applied to every child View -->
+    <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.Light.DarkActionBar">
+        <item name="android:fitsSystemWindows">false</item>
+    </style>
+    <style name="AppTheme.Dark" parent="@android:style/Theme.DeviceDefault">
+        <item name="android:fitsSystemWindows">false</item>
+    </style>
+</resources>
