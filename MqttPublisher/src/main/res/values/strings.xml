@@ -40,4 +40,6 @@
         <item>@string/mqtt_prot_ws</item>
         <item>@string/mqtt_prot_wss</item>        
     </string-array>
+    <string name="json_payload_enabled">Publish JSON with Timestamp</string>
+    <string name="json_payload_enabled_sum">Wrap values in JSON payload with ECU capture timestamp</string>
 </resources>
