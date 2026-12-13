@@ -1,9 +1,13 @@
 package com.fr3ts0n.androbd.plugin.mqtt;
 
 
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.preference.MultiSelectListPreference;
+import android.preference.Preference;
 import android.preference.PreferenceActivity;
+import android.preference.PreferenceManager;
+import android.security.KeyChain;
 
 import java.util.Arrays;
 import java.util.Comparator;
@@ -16,6 +20,49 @@ public class SettingsActivity extends PreferenceActivity
         addPreferencesFromResource(R.xml.settings);
         // initialize data item selection
         initItemSelection();
+        // initialize mTLS client certificate alias selection
+        initMtlsCertSelection();
+    }
+
+    /**
+     * Initialize mTLS client certificate alias selector via Android KeyChain
+     */
+    void initMtlsCertSelection()
+    {
+        final SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        final Preference certAliasPref = findPreference(MqttPlugin.MTLS_CERT_ALIAS);
+        if (certAliasPref == null)
+        {
+            return;
+        }
+
+        String currentAlias = prefs.getString(MqttPlugin.MTLS_CERT_ALIAS, null);
+        certAliasPref.setSummary(
+            (currentAlias != null && !currentAlias.isEmpty())
+                ? currentAlias
+                : getString(R.string.mtls_cert_alias_none)
+        );
+
+        certAliasPref.setOnPreferenceClickListener(preference -> {
+            String existingAlias = prefs.getString(MqttPlugin.MTLS_CERT_ALIAS, null);
+            KeyChain.choosePrivateKeyAlias(
+                SettingsActivity.this,
+                alias -> {
+                    prefs.edit().putString(MqttPlugin.MTLS_CERT_ALIAS, alias).apply();
+                    runOnUiThread(() -> certAliasPref.setSummary(
+                        (alias != null && !alias.isEmpty())
+                            ? alias
+                            : getString(R.string.mtls_cert_alias_none)
+                    ));
+                },
+                null,
+                null,
+                null,
+                -1,
+                existingAlias
+            );
+            return true;
+        });
     }
     
     /**

@@ -40,4 +40,8 @@
         <item>@string/mqtt_prot_ws</item>
         <item>@string/mqtt_prot_wss</item>        
     </string-array>
+    <string name="mtls_enabled">Enable mTLS Client Certificate</string>
+    <string name="mtls_enabled_sum">Authenticate using a client certificate from Android KeyChain</string>
+    <string name="mtls_cert_alias">Select Client Certificate</string>
+    <string name="mtls_cert_alias_none">None selected</string>
 </resources>

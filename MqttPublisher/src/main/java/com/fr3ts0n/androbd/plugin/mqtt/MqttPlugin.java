@@ -2,7 +2,9 @@ package com.fr3ts0n.androbd.plugin.mqtt;
 
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Looper;
 import android.preference.PreferenceManager;
+import android.security.KeyChain;
 import android.util.Log;
 
 import com.fr3ts0n.androbd.plugin.Plugin;
@@ -13,9 +15,18 @@ import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
 import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 
+import java.net.Socket;
+import java.security.Principal;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.X509KeyManager;
 
 /**
  * AndrOBD MQTT publishing plugin
@@ -53,6 +64,8 @@ public class MqttPlugin
 	static final String MQTT_QOS = "mqtt_qos";
 	static final String ITEMS_SELECTED = "data_items";
 	static final String ITEMS_KNOWN = "known_items";
+	static final String MTLS_ENABLED = "mtls_enabled";
+	static final String MTLS_CERT_ALIAS = "mtls_cert_alias";
 	
 	/**
 	 * The data collection
@@ -110,6 +123,14 @@ public class MqttPlugin
 	 * Period between publishing updates
 	 */
 	int update_period = 30;
+	/**
+	 * Enable mTLS client certificate authentication
+	 */
+	boolean mMtlsEnabled = false;
+	/**
+	 * Android KeyChain alias for mTLS client certificate
+	 */
+	String mMtlsCertAlias = null;
 	
 	/**
 	 * Get preference int value
@@ -246,6 +267,73 @@ public class MqttPlugin
 			mKnownItems =
 				(HashSet<String>) sharedPreferences.getStringSet(ITEMS_KNOWN, mKnownItems);
 		}
+		
+		if (key == null || MTLS_ENABLED.equals(key))
+		{ mMtlsEnabled = sharedPreferences.getBoolean(MTLS_ENABLED, false); }
+		
+		if (key == null || MTLS_CERT_ALIAS.equals(key))
+		{ mMtlsCertAlias = sharedPreferences.getString(MTLS_CERT_ALIAS, null); }
+	}
+	
+	/**
+	 * Create a custom SSLSocketFactory using a hardware-backed client certificate
+	 * from the Android KeyChain while preserving the system trust store.
+	 *
+	 * @param alias KeyChain certificate alias
+	 * @return configured SSLSocketFactory
+	 * @throws Exception if key/cert retrieval or SSLContext initialization fails
+	 */
+	private SSLSocketFactory createMtlsSocketFactory(final String alias) throws Exception
+	{
+		final PrivateKey privateKey = KeyChain.getPrivateKey(getApplicationContext(), alias);
+		final X509Certificate[] certChain = KeyChain.getCertificateChain(getApplicationContext(), alias);
+		if (privateKey == null || certChain == null || certChain.length == 0)
+		{
+			throw new IllegalStateException("Unable to load client certificate or key for alias: " + alias);
+		}
+		
+		final X509KeyManager customKeyManager = new X509KeyManager()
+		{
+			@Override
+			public String[] getClientAliases(String keyType, Principal[] issuers)
+			{
+				return new String[]{ alias };
+			}
+			
+			@Override
+			public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket)
+			{
+				return alias;
+			}
+			
+			@Override
+			public String[] getServerAliases(String keyType, Principal[] issuers)
+			{
+				return null;
+			}
+			
+			@Override
+			public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket)
+			{
+				return null;
+			}
+			
+			@Override
+			public X509Certificate[] getCertificateChain(String requestedAlias)
+			{
+				return certChain;
+			}
+			
+			@Override
+			public PrivateKey getPrivateKey(String requestedAlias)
+			{
+				return privateKey;
+			}
+		};
+		
+		SSLContext sslContext = SSLContext.getInstance("TLS");
+		sslContext.init(new KeyManager[]{ customKeyManager }, null, null);
+		return sslContext.getSocketFactory();
 	}
 	
 	/**
@@ -262,6 +350,21 @@ public class MqttPlugin
 	 */
 	@Override
 	public void performAction()
+	{
+		if (Looper.myLooper() == Looper.getMainLooper())
+		{
+			new Thread(this::publishData).start();
+		}
+		else
+		{
+			publishData();
+		}
+	}
+	
+	/**
+	 * Connect to MQTT broker (with optional mTLS) and publish collected data off the main thread.
+	 */
+	private void publishData()
 	{
 		MqttClient client;
 		
@@ -281,6 +384,21 @@ public class MqttPlugin
 			{
 				options.setUserName(mUsername);
 				options.setPassword(mPassword.toCharArray());
+			}
+			if (mMtlsEnabled
+				&& mMtlsCertAlias != null && !mMtlsCertAlias.trim().isEmpty()
+				&& brokerProtocol != null
+				&& (brokerProtocol.startsWith("ssl://") || brokerProtocol.startsWith("wss://")))
+			{
+				try
+				{
+					options.setSocketFactory(createMtlsSocketFactory(mMtlsCertAlias.trim()));
+				}
+				catch (Exception e)
+				{
+					Log.e("MQTT", "mTLS setup failed", e);
+					throw new MqttException(e);
+				}
 			}
 			client.connect(options);
 			
