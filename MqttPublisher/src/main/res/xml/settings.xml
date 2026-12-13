@@ -27,6 +27,12 @@
             android:summary="@string/mqtt_prefix_sum"
             android:title="@string/mqtt_prefix"/>
 
+        <CheckBoxPreference
+            android:defaultValue="true"
+            android:key="json_payload_enabled"
+            android:summary="@string/json_payload_enabled_sum"
+            android:title="@string/json_payload_enabled"/>
+
     </PreferenceCategory>
 
     <PreferenceCategory
@@ -73,7 +79,7 @@
             android:title="@string/mqtt_clientid" />
 
         <ListPreference
-            android:defaultValue="0"
+            android:defaultValue="1"
             android:entries="@array/mqtt_qos"
             android:entryValues="@array/mqtt_qos"
             android:key="mqtt_qos"

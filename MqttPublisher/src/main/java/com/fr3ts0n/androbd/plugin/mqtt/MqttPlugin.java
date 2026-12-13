@@ -10,10 +10,17 @@ import android.util.Log;
 import com.fr3ts0n.androbd.plugin.Plugin;
 import com.fr3ts0n.androbd.plugin.PluginInfo;
 
+import org.eclipse.paho.client.mqttv3.DisconnectedBufferOptions;
+import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
+import org.eclipse.paho.client.mqttv3.MqttAsyncClient;
+import org.eclipse.paho.client.mqttv3.MqttCallbackExtended;
 import org.eclipse.paho.client.mqttv3.MqttClient;
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
 import org.eclipse.paho.client.mqttv3.MqttException;
-import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
+import org.eclipse.paho.client.mqttv3.MqttMessage;
+import org.eclipse.paho.client.mqttv3.persist.MqttDefaultFilePersistence;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.net.Socket;
 import java.security.Principal;
@@ -66,11 +73,16 @@ public class MqttPlugin
 	static final String ITEMS_KNOWN = "known_items";
 	static final String MTLS_ENABLED = "mtls_enabled";
 	static final String MTLS_CERT_ALIAS = "mtls_cert_alias";
+	static final String JSON_PAYLOAD_ENABLED = "json_payload_enabled";
 	
 	/**
 	 * The data collection
 	 */
 	static final HashMap<String, String> valueMap = new HashMap<>();
+	/**
+	 * Capture timestamps (epoch ms) for collected data items
+	 */
+	static final HashMap<String, Long> timestampMap = new HashMap<>();
 	
 	SharedPreferences prefs;
 	String mqtt_prefix = "";
@@ -106,7 +118,7 @@ public class MqttPlugin
 	/**
 	 * QOS preselection value
 	 */
-	int mQos = 0;
+	int mQos = 1;
 	/**
 	 * set of items which are known to the plugin
 	 */
@@ -131,6 +143,17 @@ public class MqttPlugin
 	 * Android KeyChain alias for mTLS client certificate
 	 */
 	String mMtlsCertAlias = null;
+	/**
+	 * Enable JSON payload with capture timestamp
+	 */
+	boolean mJsonPayloadEnabled = true;
+	/**
+	 * Persistent MQTT async client for store-and-forward buffering
+	 */
+	private final Object clientLock = new Object();
+	private MqttAsyncClient mClient = null;
+	private String mActiveBrokerUrl = null;
+	private String mActiveClientId = null;
 	
 	/**
 	 * Get preference int value
@@ -209,6 +232,8 @@ public class MqttPlugin
 		// forget about settings changes
 		prefs.unregisterOnSharedPreferenceChangeListener(this);
 		
+		closeClient();
+		
 		super.onDestroy();
 	}
 	
@@ -251,7 +276,7 @@ public class MqttPlugin
 		                               .replaceAll("\\s+","-"); }
 
 		if (key == null || MQTT_QOS.equals(key))
-		{ mQos = getPrefsInt(sharedPreferences, MQTT_QOS, 0); }
+		{ mQos = getPrefsInt(sharedPreferences, MQTT_QOS, 1); }
 		
 		if (key == null || MQTT_RETAIN.equals(key))
 		{ mRetain = sharedPreferences.getBoolean(MQTT_RETAIN, true); }
@@ -273,6 +298,9 @@ public class MqttPlugin
 		
 		if (key == null || MTLS_CERT_ALIAS.equals(key))
 		{ mMtlsCertAlias = sharedPreferences.getString(MTLS_CERT_ALIAS, null); }
+		
+		if (key == null || JSON_PAYLOAD_ENABLED.equals(key))
+		{ mJsonPayloadEnabled = sharedPreferences.getBoolean(JSON_PAYLOAD_ENABLED, true); }
 	}
 	
 	/**
@@ -337,6 +365,143 @@ public class MqttPlugin
 	}
 	
 	/**
+	 * Build Paho DisconnectedBufferOptions for offline store-and-forward queuing.
+	 */
+	private DisconnectedBufferOptions createDisconnectedBufferOptions()
+	{
+		DisconnectedBufferOptions bufferOpts = new DisconnectedBufferOptions();
+		bufferOpts.setBufferEnabled(true);
+		bufferOpts.setBufferSize(10000);
+		bufferOpts.setPersistBuffer(true);
+		bufferOpts.setDeleteOldestMessages(true);
+		return bufferOpts;
+	}
+	
+	/**
+	 * Get or initialize the persistent disk-backed MqttAsyncClient.
+	 */
+	private MqttAsyncClient getOrCreateClient(final String brokerUrl) throws MqttException
+	{
+		synchronized (clientLock)
+		{
+			if (mClient == null
+				|| !brokerUrl.equals(mActiveBrokerUrl)
+				|| (mClientId != null && !mClientId.equals(mActiveClientId)))
+			{
+				closeClient();
+				MqttDefaultFilePersistence persistence =
+					new MqttDefaultFilePersistence(getApplicationContext().getFilesDir().getAbsolutePath());
+				final MqttAsyncClient client = new MqttAsyncClient(brokerUrl, mClientId, persistence);
+				final DisconnectedBufferOptions bufferOpts = createDisconnectedBufferOptions();
+				client.setBufferOpts(bufferOpts);
+				client.setCallback(new MqttCallbackExtended()
+				{
+					@Override
+					public void connectComplete(boolean reconnect, String serverURI)
+					{
+						Log.i("MQTT", "Connected: " + serverURI + " (reconnect=" + reconnect + ")");
+						if (!reconnect)
+						{
+							client.setBufferOpts(createDisconnectedBufferOptions());
+						}
+					}
+					
+					@Override
+					public void connectionLost(Throwable cause)
+					{
+						Log.w("MQTT", "Connection lost", cause);
+					}
+					
+					@Override
+					public void messageArrived(String topic, MqttMessage message)
+					{
+					}
+					
+					@Override
+					public void deliveryComplete(IMqttDeliveryToken token)
+					{
+					}
+				});
+				mClient = client;
+				mActiveBrokerUrl = brokerUrl;
+				mActiveClientId = mClientId;
+			}
+			return mClient;
+		}
+	}
+	
+	/**
+	 * Close and clean up the active MQTT client instance.
+	 */
+	private void closeClient()
+	{
+		synchronized (clientLock)
+		{
+			if (mClient != null)
+			{
+				try
+				{
+					if (mClient.isConnected())
+					{
+						mClient.disconnect().waitForCompletion(2000);
+					}
+				}
+				catch (MqttException ignored)
+				{
+				}
+				try
+				{
+					mClient.close();
+				}
+				catch (MqttException ignored)
+				{
+				}
+				mClient = null;
+				mActiveBrokerUrl = null;
+				mActiveClientId = null;
+			}
+		}
+	}
+	
+	/**
+	 * Format value payload as JSON with capture timestamp or legacy raw string.
+	 */
+	private String formatPayload(String rawValue, long captureTimeMs)
+	{
+		if (!mJsonPayloadEnabled)
+		{
+			return rawValue;
+		}
+		try
+		{
+			JSONObject json = new JSONObject();
+			json.put("ts", captureTimeMs);
+			try
+			{
+				double numericVal = Double.parseDouble(rawValue);
+				if (!Double.isNaN(numericVal) && !Double.isInfinite(numericVal))
+				{
+					json.put("val", numericVal);
+				}
+				else
+				{
+					json.put("val", rawValue);
+				}
+			}
+			catch (NumberFormatException | NullPointerException ex)
+			{
+				json.put("val", rawValue);
+			}
+			return json.toString();
+		}
+		catch (JSONException e)
+		{
+			Log.e("MQTT", "Failed to serialize JSON payload", e);
+			return rawValue;
+		}
+	}
+	
+	/**
 	 * get own plugin info
 	 */
 	@Override
@@ -362,12 +527,11 @@ public class MqttPlugin
 	}
 	
 	/**
-	 * Connect to MQTT broker (with optional mTLS) and publish collected data off the main thread.
+	 * Connect to MQTT broker (with optional mTLS and store-and-forward buffering)
+	 * and publish collected data off the main thread.
 	 */
 	private void publishData()
 	{
-		MqttClient client;
-		
 		// Nothing to be sent - finished!
 		if (valueMap.isEmpty()) { return; }
 		
@@ -376,50 +540,53 @@ public class MqttPlugin
 		
 		try
 		{
-			Log.i("MQTT", "Connect: " + BROKER_URL);
-			
-			client = new MqttClient(BROKER_URL, mClientId, new MemoryPersistence());
-			final MqttConnectOptions options = new MqttConnectOptions();
-			if (mUsername != null && !mUsername.trim().equals(""))
+			final MqttAsyncClient client = getOrCreateClient(BROKER_URL);
+			if (!client.isConnected())
 			{
-				options.setUserName(mUsername);
-				options.setPassword(mPassword.toCharArray());
-			}
-			if (mMtlsEnabled
-				&& mMtlsCertAlias != null && !mMtlsCertAlias.trim().isEmpty()
-				&& brokerProtocol != null
-				&& (brokerProtocol.startsWith("ssl://") || brokerProtocol.startsWith("wss://")))
-			{
+				Log.i("MQTT", "Connect: " + BROKER_URL);
+				final MqttConnectOptions options = new MqttConnectOptions();
+				options.setCleanSession(false);
+				options.setAutomaticReconnect(true);
+				if (mUsername != null && !mUsername.trim().equals(""))
+				{
+					options.setUserName(mUsername);
+					options.setPassword(mPassword.toCharArray());
+				}
 				try
 				{
-					options.setSocketFactory(createMtlsSocketFactory(mMtlsCertAlias.trim()));
+					if (mMtlsEnabled
+						&& mMtlsCertAlias != null && !mMtlsCertAlias.trim().isEmpty()
+						&& brokerProtocol != null
+						&& (brokerProtocol.startsWith("ssl://") || brokerProtocol.startsWith("wss://")))
+					{
+						options.setSocketFactory(createMtlsSocketFactory(mMtlsCertAlias.trim()));
+					}
+					client.connect(options).waitForCompletion();
 				}
-				catch (Exception e)
+				catch (Exception connectEx)
 				{
-					Log.e("MQTT", "mTLS setup failed", e);
-					throw new MqttException(e);
+					Log.w("MQTT", "Connect failed; queueing messages in offline buffer", connectEx);
 				}
 			}
-			client.connect(options);
 			
-			
+			final int publishQos = Math.max(1, mQos);
 			synchronized (valueMap)
 			{
 				// loop through data items
 				for (Map.Entry<String, String> entry : valueMap.entrySet())
 				{
-					// get topic and value
-					String topic = mqtt_prefix + entry.getKey();
-					String value = entry.getValue();
-					// publish topic
-					client.publish(topic, value.getBytes(), mQos, mRetain);
+					String key = entry.getKey();
+					String topic = mqtt_prefix + key;
+					String rawValue = entry.getValue();
+					Long captureTimeObj = timestampMap.get(key);
+					long captureTimeMs = (captureTimeObj != null) ? captureTimeObj : System.currentTimeMillis();
+					String payload = formatPayload(rawValue, captureTimeMs);
+					// publish topic (queued into Paho DisconnectedMessageBuffer when offline)
+					client.publish(topic, payload.getBytes(), publishQos, mRetain);
 					// Log message
-					Log.d("MQTT", "Published data. Topic: " + topic + " Message: " + value);
+					Log.d("MQTT", "Published data. Topic: " + topic + " Message: " + payload);
 				}
 			}
-			
-			// disconnect client
-			client.disconnect();
 		}
 		catch (MqttException e)
 		{
@@ -467,6 +634,7 @@ public class MqttPlugin
 		synchronized (valueMap)
 		{
 			valueMap.clear();
+			timestampMap.clear();
 		}
 	}
 	
@@ -479,12 +647,14 @@ public class MqttPlugin
 	@Override
 	public void onDataUpdate(String key, String value)
 	{
+		long captureTimeMs = System.currentTimeMillis();
 		synchronized (valueMap)
 		{
 			// add value if it is to be published ...
 			if (mSelectedItems.size() == 0 || mSelectedItems.contains(key))
 			{
 				valueMap.put(key, value);
+				timestampMap.put(key, captureTimeMs);
 			}
 		}
 	}

@@ -44,4 +44,6 @@
     <string name="mtls_enabled_sum">Authenticate using a client certificate from Android KeyChain</string>
     <string name="mtls_cert_alias">Select Client Certificate</string>
     <string name="mtls_cert_alias_none">None selected</string>
+    <string name="json_payload_enabled">Publish JSON with Timestamp</string>
+    <string name="json_payload_enabled_sum">Wrap values in JSON payload with ECU capture timestamp</string>
 </resources>
