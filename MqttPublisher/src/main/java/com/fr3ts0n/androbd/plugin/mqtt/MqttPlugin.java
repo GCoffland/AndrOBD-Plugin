@@ -2,10 +2,13 @@ package com.fr3ts0n.androbd.plugin.mqtt;
 
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Looper;
 import android.preference.PreferenceManager;
+import android.provider.Settings;
 import android.security.KeyChain;
 import android.util.Log;
+import android.widget.Toast;
 
 import com.fr3ts0n.androbd.plugin.Plugin;
 import com.fr3ts0n.androbd.plugin.PluginInfo;
@@ -223,6 +226,37 @@ public class MqttPlugin
 		updateThread.start();
 	}
 	
+	@Override
+	public int onStartCommand(Intent intent, int flags, int startId)
+	{
+		if (intent != null)
+		{
+			final String action = intent.getAction();
+			if (DATA.equals(action))
+			{
+				String dataStr = intent.getStringExtra(EXTRA_DATA);
+				if (dataStr != null)
+				{
+					int eqIdx = dataStr.indexOf('=');
+					if (eqIdx > 0)
+					{
+						onDataUpdate(dataStr.substring(0, eqIdx), dataStr.substring(eqIdx + 1));
+					}
+				}
+				return super.onStartCommand(null, flags, startId);
+			}
+			if (ACTION.equals(action))
+			{
+				Toast.makeText(
+					getApplicationContext(),
+					"MQTT: Publishing " + valueMap.size() + " item(s)",
+					Toast.LENGTH_SHORT
+				).show();
+			}
+		}
+		return super.onStartCommand(intent, flags, startId);
+	}
+
 	@Override
 	public void onDestroy()
 	{
@@ -541,31 +575,35 @@ public class MqttPlugin
 		try
 		{
 			final MqttAsyncClient client = getOrCreateClient(BROKER_URL);
-			if (!client.isConnected())
+			synchronized (clientLock)
 			{
-				Log.i("MQTT", "Connect: " + BROKER_URL);
-				final MqttConnectOptions options = new MqttConnectOptions();
-				options.setCleanSession(false);
-				options.setAutomaticReconnect(true);
-				if (mUsername != null && !mUsername.trim().equals(""))
+				if (!client.isConnected())
 				{
-					options.setUserName(mUsername);
-					options.setPassword(mPassword.toCharArray());
-				}
-				try
-				{
-					if (mMtlsEnabled
-						&& mMtlsCertAlias != null && !mMtlsCertAlias.trim().isEmpty()
-						&& brokerProtocol != null
-						&& (brokerProtocol.startsWith("ssl://") || brokerProtocol.startsWith("wss://")))
+					Log.i("MQTT", "Connect: " + BROKER_URL);
+					final MqttConnectOptions options = new MqttConnectOptions();
+					options.setCleanSession(false);
+					options.setAutomaticReconnect(true);
+					options.setConnectionTimeout(10);
+					if (mUsername != null && !mUsername.trim().equals(""))
 					{
-						options.setSocketFactory(createMtlsSocketFactory(mMtlsCertAlias.trim()));
+						options.setUserName(mUsername);
+						options.setPassword(mPassword.toCharArray());
 					}
-					client.connect(options).waitForCompletion();
-				}
-				catch (Exception connectEx)
-				{
-					Log.w("MQTT", "Connect failed; queueing messages in offline buffer", connectEx);
+					try
+					{
+						if (mMtlsEnabled
+							&& mMtlsCertAlias != null && !mMtlsCertAlias.trim().isEmpty()
+							&& brokerProtocol != null
+							&& (brokerProtocol.startsWith("ssl://") || brokerProtocol.startsWith("wss://")))
+						{
+							options.setSocketFactory(createMtlsSocketFactory(mMtlsCertAlias.trim()));
+						}
+						client.connect(options).waitForCompletion();
+					}
+					catch (Exception connectEx)
+					{
+						Log.w("MQTT", "Connect failed; queueing messages in offline buffer", connectEx);
+					}
 				}
 			}
 			
@@ -602,6 +640,15 @@ public class MqttPlugin
 	@Override
 	public void performConfigure()
 	{
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+			&& !Settings.canDrawOverlays(getApplicationContext()))
+		{
+			Toast.makeText(
+				getApplicationContext(),
+				"Open AndrOBD MqttPublisher from launcher, or grant 'Display over other apps' to open from AndrOBD",
+				Toast.LENGTH_LONG
+			).show();
+		}
 		Intent cfgIntent = new Intent(getApplicationContext(), SettingsActivity.class);
 		cfgIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 		startActivity(cfgIntent);
@@ -615,6 +662,7 @@ public class MqttPlugin
 	@Override
 	public void onDataListUpdate(String csvString)
 	{
+		if (csvString == null) { return; }
 		// append unknown items to list of known items
 		//noinspection SynchronizeOnNonFinalField
 		synchronized (mKnownItems)
