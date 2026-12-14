@@ -2,6 +2,7 @@ package com.fr3ts0n.androbd.plugin.mqtt;
 
 
 import android.os.Bundle;
+import android.preference.CheckBoxPreference;
 import android.preference.MultiSelectListPreference;
 import android.preference.PreferenceActivity;
 
@@ -38,8 +39,18 @@ public class SettingsActivity extends PreferenceActivity
         });
 
         // assign list to preference selection
-        MultiSelectListPreference pref = (MultiSelectListPreference)findPreference(MqttPlugin.ITEMS_SELECTED);
+        final MultiSelectListPreference pref = (MultiSelectListPreference)findPreference(MqttPlugin.ITEMS_SELECTED);
         pref.setEntries(items);
         pref.setEntryValues(items);
+
+        final CheckBoxPreference publishAllPref = (CheckBoxPreference)findPreference(MqttPlugin.PUBLISH_ALL_ITEMS);
+        if (publishAllPref != null)
+        {
+            pref.setEnabled(!publishAllPref.isChecked());
+            publishAllPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                pref.setEnabled(!Boolean.TRUE.equals(newValue));
+                return true;
+            });
+        }
     }
 }
