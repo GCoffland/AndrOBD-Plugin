@@ -440,16 +440,62 @@ public class MqttPlugin
 	}
 	
 	/**
-	 * Create a custom SSLSocketFactory using a hardware-backed client certificate
-	 * from the Android KeyChain while preserving the system trust store.
-	 *
-	 * @param context Android Context
-	 * @param alias   KeyChain certificate alias
-	 * @return configured SSLSocketFactory
-	 * @throws Exception if key/cert retrieval or SSLContext initialization fails
+	 * Diagnostic and SSLSocketFactory holder for mTLS connections.
 	 */
-	public static SSLSocketFactory createMtlsSocketFactory(final Context context, final String alias) throws Exception
+	public static class MtlsContext
 	{
+		public final String brokerUri;
+		public final boolean mtlsEnabled;
+		public final String alias;
+		public boolean keyChainLoaded = false;
+		public String keyAlgorithm = "N/A";
+		public int chainLength = 0;
+		public String subjectDn = "N/A";
+		public String issuerDn = "N/A";
+		public volatile boolean handshakeRequestedCert = false;
+		public SSLSocketFactory socketFactory = null;
+		
+		public MtlsContext(String brokerUri, boolean mtlsEnabled, String alias)
+		{
+			this.brokerUri = brokerUri;
+			this.mtlsEnabled = mtlsEnabled;
+			this.alias = (alias != null) ? alias.trim() : "";
+		}
+		
+		public String formatDiagnostics()
+		{
+			StringBuilder sb = new StringBuilder();
+			sb.append("Broker URI: ").append(brokerUri).append("\n");
+			sb.append("mTLS Enabled: ").append(mtlsEnabled)
+			  .append(", Alias: ").append(alias.isEmpty() ? "none" : alias).append("\n");
+			sb.append("KeyChain Loaded: ").append(keyChainLoaded)
+			  .append(" (Key: ").append(keyAlgorithm)
+			  .append(", Chain len: ").append(chainLength)
+			  .append(", Subject: ").append(subjectDn)
+			  .append(", Issuer: ").append(issuerDn).append(")\n");
+			sb.append("TLS Handshake Requested Client Cert (chooseClientAlias called): ")
+			  .append(handshakeRequestedCert);
+			return sb.toString();
+		}
+	}
+	
+	/**
+	 * Build an MtlsContext with an X509ExtendedKeyManager that unconditionally returns
+	 * the configured alias and records handshake diagnostics.
+	 */
+	public static MtlsContext buildMtlsContext(
+		final Context context,
+		final String brokerUri,
+		final boolean mtlsEnabled,
+		final String rawAlias) throws Exception
+	{
+		final MtlsContext ctx = new MtlsContext(brokerUri, mtlsEnabled, rawAlias);
+		if (!mtlsEnabled || ctx.alias.isEmpty() || !isTlsBrokerUrl(brokerUri))
+		{
+			return ctx;
+		}
+		
+		final String alias = ctx.alias;
 		final PrivateKey privateKey = KeyChain.getPrivateKey(context, alias);
 		final X509Certificate[] certChain = KeyChain.getCertificateChain(context, alias);
 		if (privateKey == null || certChain == null || certChain.length == 0)
@@ -457,23 +503,32 @@ public class MqttPlugin
 			throw new IllegalStateException("Unable to load client certificate or key for alias: " + alias);
 		}
 		
+		ctx.keyChainLoaded = true;
+		ctx.keyAlgorithm = privateKey.getAlgorithm();
+		ctx.chainLength = certChain.length;
+		ctx.subjectDn = String.valueOf(certChain[0].getSubjectDN());
+		ctx.issuerDn = String.valueOf(certChain[0].getIssuerDN());
+		
 		final X509ExtendedKeyManager customKeyManager = new X509ExtendedKeyManager()
 		{
 			@Override
 			public String[] getClientAliases(String keyType, Principal[] issuers)
 			{
+				ctx.handshakeRequestedCert = true;
 				return new String[]{ alias };
 			}
 			
 			@Override
 			public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket)
 			{
+				ctx.handshakeRequestedCert = true;
 				return alias;
 			}
 			
 			@Override
 			public String chooseEngineClientAlias(String[] keyType, Principal[] issuers, SSLEngine engine)
 			{
+				ctx.handshakeRequestedCert = true;
 				return alias;
 			}
 			
@@ -510,7 +565,13 @@ public class MqttPlugin
 		
 		SSLContext sslContext = SSLContext.getInstance("TLS");
 		sslContext.init(new KeyManager[]{ customKeyManager }, null, null);
-		return sslContext.getSocketFactory();
+		ctx.socketFactory = sslContext.getSocketFactory();
+		return ctx;
+	}
+	
+	public static SSLSocketFactory createMtlsSocketFactory(final Context context, final String alias) throws Exception
+	{
+		return buildMtlsContext(context, "wss://localhost:443", true, alias).socketFactory;
 	}
 	
 	private SSLSocketFactory createMtlsSocketFactory(final String alias) throws Exception
@@ -716,13 +777,18 @@ public class MqttPlugin
 					}
 					try
 					{
-						if (mMtlsEnabled
-							&& mMtlsCertAlias != null && !mMtlsCertAlias.trim().isEmpty()
-							&& isTlsBrokerUrl(BROKER_URL))
+						MtlsContext mtlsCtx = buildMtlsContext(
+							getApplicationContext(),
+							BROKER_URL,
+							mMtlsEnabled,
+							mMtlsCertAlias
+						);
+						if (mtlsCtx.socketFactory != null)
 						{
-							options.setSocketFactory(createMtlsSocketFactory(mMtlsCertAlias.trim()));
+							options.setSocketFactory(mtlsCtx.socketFactory);
 						}
 						client.connect(options).waitForCompletion();
+						Log.i("MQTT", "mTLS state: " + mtlsCtx.formatDiagnostics().replace('\n', ' '));
 					}
 					catch (Exception connectEx)
 					{
@@ -771,13 +837,29 @@ public class MqttPlugin
 	}
 	
 	/**
+	 * Result container for the "Test MQTT Connection" action in SettingsActivity.
+	 */
+	public static class ConnectionTestResult
+	{
+		public final boolean success;
+		public final String title;
+		public final String message;
+		
+		public ConnectionTestResult(boolean success, String title, String message)
+		{
+			this.success = success;
+			this.title = title;
+			this.message = message;
+		}
+	}
+	
+	/**
 	 * Synchronous connection and publish test invoked from SettingsActivity.
 	 *
 	 * @param context Android Context
-	 * @return success summary message
-	 * @throws Exception if connection, TLS/mTLS setup, or test publish fails
+	 * @return ConnectionTestResult containing status, error/cause chain, and mTLS diagnostics
 	 */
-	public static String runConnectionTest(Context context) throws Exception
+	public static ConnectionTestResult runConnectionTest(Context context)
 	{
 		SharedPreferences sp = PreferenceManager.getDefaultSharedPreferences(context);
 		String protocol = sp.getString(MQTT_PROTOCOL, context.getString(R.string.mqtt_prot_tcp));
@@ -804,16 +886,21 @@ public class MqttPlugin
 			: (rawPrefix.trim().endsWith("/") ? rawPrefix.trim() : (rawPrefix.trim() + "/"));
 		String testTopic = prefix + "test";
 		
-		JSONObject json = new JSONObject();
-		json.put("ts", System.currentTimeMillis());
-		json.put("val", "connection_test");
-		String payload = json.toString();
-		
-		MqttDefaultFilePersistence persistence =
-			new MqttDefaultFilePersistence(context.getFilesDir().getAbsolutePath());
-		MqttAsyncClient testClient = new MqttAsyncClient(brokerUrl, testClientId, persistence);
+		MtlsContext mtlsCtx = new MtlsContext(brokerUrl, mtlsEnabled, mtlsAlias);
+		MqttAsyncClient testClient = null;
 		try
 		{
+			mtlsCtx = buildMtlsContext(context, brokerUrl, mtlsEnabled, mtlsAlias);
+			
+			JSONObject json = new JSONObject();
+			json.put("ts", System.currentTimeMillis());
+			json.put("val", "connection_test");
+			String payload = json.toString();
+			
+			MqttDefaultFilePersistence persistence =
+				new MqttDefaultFilePersistence(context.getFilesDir().getAbsolutePath());
+			testClient = new MqttAsyncClient(brokerUrl, testClientId, persistence);
+			
 			MqttConnectOptions options = new MqttConnectOptions();
 			options.setCleanSession(true);
 			options.setAutomaticReconnect(false);
@@ -823,9 +910,9 @@ public class MqttPlugin
 				options.setUserName(username.trim());
 				options.setPassword((password != null ? password : "").toCharArray());
 			}
-			if (mtlsEnabled && mtlsAlias != null && !mtlsAlias.trim().isEmpty() && isTlsBrokerUrl(brokerUrl))
+			if (mtlsCtx.socketFactory != null)
 			{
-				options.setSocketFactory(createMtlsSocketFactory(context, mtlsAlias.trim()));
+				options.setSocketFactory(mtlsCtx.socketFactory);
 			}
 			
 			testClient.connect(options).waitForCompletion(15000);
@@ -837,18 +924,43 @@ public class MqttPlugin
 			catch (Exception ignored)
 			{
 			}
-			return "SUCCESS! Connected and published to " + brokerUrl
+			
+			String msg = "SUCCESS! Connected and published to " + brokerUrl
 				+ "\nTopic: " + testTopic
-				+ "\nPayload: " + payload;
+				+ "\nPayload: " + payload
+				+ "\n\n" + mtlsCtx.formatDiagnostics();
+			return new ConnectionTestResult(true, "MQTT Connection Test", msg);
+		}
+		catch (Throwable t)
+		{
+			StringBuilder sb = new StringBuilder();
+			sb.append(t.toString());
+			Throwable cause = t.getCause();
+			int depth = 0;
+			while (cause != null && depth < 6)
+			{
+				sb.append("\n\nCaused by:\n").append(cause.toString());
+				if (cause.getCause() == cause)
+				{
+					break;
+				}
+				cause = cause.getCause();
+				depth++;
+			}
+			sb.append("\n\n").append(mtlsCtx.formatDiagnostics());
+			return new ConnectionTestResult(false, "MQTT Connection Failed", sb.toString());
 		}
 		finally
 		{
-			try
+			if (testClient != null)
 			{
-				testClient.close();
-			}
-			catch (Exception ignored)
-			{
+				try
+				{
+					testClient.close();
+				}
+				catch (Exception ignored)
+				{
+				}
 			}
 		}
 	}

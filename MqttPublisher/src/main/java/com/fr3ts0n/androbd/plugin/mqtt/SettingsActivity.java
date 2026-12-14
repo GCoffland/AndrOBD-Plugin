@@ -48,41 +48,14 @@ public class SettingsActivity extends PreferenceActivity
         testPref.setOnPreferenceClickListener(preference -> {
             Toast.makeText(SettingsActivity.this, "Connecting to MQTT broker...", Toast.LENGTH_SHORT).show();
             new Thread(() -> {
-                String dialogTitle;
-                String dialogMessage;
-                try
-                {
-                    dialogTitle = "MQTT Connection Test";
-                    dialogMessage = MqttPlugin.runConnectionTest(getApplicationContext());
-                }
-                catch (Throwable t)
-                {
-                    dialogTitle = "MQTT Connection Failed";
-                    StringBuilder sb = new StringBuilder();
-                    sb.append(t.toString());
-                    Throwable cause = t.getCause();
-                    int depth = 0;
-                    while (cause != null && depth < 6)
-                    {
-                        sb.append("\n\nCaused by:\n").append(cause.toString());
-                        if (cause.getCause() == cause)
-                        {
-                            break;
-                        }
-                        cause = cause.getCause();
-                        depth++;
-                    }
-                    dialogMessage = sb.toString();
-                }
-
-                final String finalTitle = dialogTitle;
-                final String finalMessage = dialogMessage;
+                final MqttPlugin.ConnectionTestResult result =
+                    MqttPlugin.runConnectionTest(getApplicationContext());
                 runOnUiThread(() -> {
                     if (!isFinishing())
                     {
                         new AlertDialog.Builder(SettingsActivity.this)
-                            .setTitle(finalTitle)
-                            .setMessage(finalMessage)
+                            .setTitle(result.title)
+                            .setMessage(result.message)
                             .setPositiveButton(android.R.string.ok, null)
                             .show();
                     }
