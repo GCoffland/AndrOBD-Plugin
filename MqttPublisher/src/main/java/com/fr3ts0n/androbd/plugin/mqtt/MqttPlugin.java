@@ -72,6 +72,7 @@ public class MqttPlugin
 	static final String MQTT_CLIENTID = "mqtt_clientid";
 	static final String MQTT_RETAIN = "mqtt_retain";
 	static final String MQTT_QOS = "mqtt_qos";
+	static final String PUBLISH_ALL_ITEMS = "publish_all_items";
 	static final String ITEMS_SELECTED = "data_items";
 	static final String ITEMS_KNOWN = "known_items";
 	static final String MTLS_ENABLED = "mtls_enabled";
@@ -126,6 +127,10 @@ public class MqttPlugin
 	 * set of items which are known to the plugin
 	 */
 	protected static HashSet<String> mKnownItems = new HashSet<>();
+	/**
+	 * Publish all available OBD data items without filtering
+	 */
+	boolean mPublishAllItems = true;
 	/**
 	 * set of items to be published
 	 */
@@ -314,6 +319,9 @@ public class MqttPlugin
 		
 		if (key == null || MQTT_RETAIN.equals(key))
 		{ mRetain = sharedPreferences.getBoolean(MQTT_RETAIN, true); }
+		
+		if (key == null || PUBLISH_ALL_ITEMS.equals(key))
+		{ mPublishAllItems = sharedPreferences.getBoolean(PUBLISH_ALL_ITEMS, true); }
 		
 		if (key == null || ITEMS_SELECTED.equals(key))
 		{
@@ -696,10 +704,13 @@ public class MqttPlugin
 	public void onDataUpdate(String key, String value)
 	{
 		long captureTimeMs = System.currentTimeMillis();
+		boolean publishAll = (prefs != null)
+			? prefs.getBoolean(PUBLISH_ALL_ITEMS, true)
+			: mPublishAllItems;
 		synchronized (valueMap)
 		{
 			// add value if it is to be published ...
-			if (mSelectedItems.size() == 0 || mSelectedItems.contains(key))
+			if (publishAll || mSelectedItems.contains(key))
 			{
 				valueMap.put(key, value);
 				timestampMap.put(key, captureTimeMs);

@@ -21,6 +21,8 @@
     <string name="mqtt_qos_sum">MQTT Quality of service (0-2)</string>
     <string name="data_items">Data items</string>
     <string name="data_items_sum">Select data items to be published to MQTT</string>
+    <string name="publish_all_items">Publish All Data Items</string>
+    <string name="publish_all_items_sum">Automatically publish all available OBD metrics without filtering</string>
     <string-array name="mqtt_qos">
         <item>0</item>
         <item>1</item>
