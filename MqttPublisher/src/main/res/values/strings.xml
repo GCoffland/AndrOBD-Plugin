@@ -1,6 +1,8 @@
 <resources>
     <string name="app_name" translatable="false">AndrOBD MqttPublisher</string>
     <string name="settings">Plugin Settings</string>
+    <string name="test_connection">Test MQTT Connection</string>
+    <string name="test_connection_sum">Tap to connect and send a test message to car/test</string>
     <string name="mqtt_settings">MQTT settings</string>
     <string name="mqtt_hostname">MQTT host name</string>
     <string name="mqtt_hostname_sum">MQTT broker host name / IP address</string>

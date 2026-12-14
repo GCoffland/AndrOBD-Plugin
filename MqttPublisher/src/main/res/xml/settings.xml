@@ -3,6 +3,11 @@
                   android:icon="@android:drawable/ic_menu_manage"
                   android:title="@string/settings">
     <Preference
+        android:key="test_connection"
+        android:title="@string/test_connection"
+        android:summary="@string/test_connection_sum" />
+
+    <Preference
         android:title="@string/app_name"
         android:summary="@string/app_version" />
 

@@ -1,5 +1,6 @@
 package com.fr3ts0n.androbd.plugin.mqtt;
 
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
@@ -35,8 +36,9 @@ import java.util.Map;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.X509KeyManager;
+import javax.net.ssl.X509ExtendedKeyManager;
 
 /**
  * AndrOBD MQTT publishing plugin
@@ -78,6 +80,7 @@ public class MqttPlugin
 	static final String MTLS_ENABLED = "mtls_enabled";
 	static final String MTLS_CERT_ALIAS = "mtls_cert_alias";
 	static final String JSON_PAYLOAD_ENABLED = "json_payload_enabled";
+	static final String TEST_CONNECTION = "test_connection";
 	
 	/**
 	 * The data collection
@@ -162,6 +165,82 @@ public class MqttPlugin
 	private MqttAsyncClient mClient = null;
 	private String mActiveBrokerUrl = null;
 	private String mActiveClientId = null;
+	private volatile boolean mIsConnecting = false;
+	private volatile boolean mIsPublishing = false;
+	private volatile long mLastConnectAttemptMs = 0L;
+	private volatile long mLastPublishMs = 0L;
+	
+	/**
+	 * Build a clean, validated Paho MQTT broker URI (e.g. wss://mqtt.nullpointer.games:443).
+	 */
+	public static String buildBrokerUrl(String protocolPref, String hostPref, int portPref)
+	{
+		String scheme = (protocolPref != null) ? protocolPref.trim().toLowerCase() : "tcp://";
+		if (scheme.endsWith("://"))
+		{
+			scheme = scheme.substring(0, scheme.length() - 3);
+		}
+		if (scheme.isEmpty())
+		{
+			scheme = "tcp";
+		}
+		
+		String host = (hostPref != null) ? hostPref.trim() : "localhost";
+		int schemeSep = host.indexOf("://");
+		if (schemeSep >= 0)
+		{
+			String embeddedScheme = host.substring(0, schemeSep).trim().toLowerCase();
+			if ("tcp".equals(embeddedScheme) || "ssl".equals(embeddedScheme)
+				|| "ws".equals(embeddedScheme) || "wss".equals(embeddedScheme))
+			{
+				scheme = embeddedScheme;
+			}
+			host = host.substring(schemeSep + 3).trim();
+		}
+		
+		String path = "";
+		int slashIdx = host.indexOf('/');
+		if (slashIdx >= 0)
+		{
+			String rawPath = host.substring(slashIdx).trim();
+			if (!"/".equals(rawPath))
+			{
+				path = rawPath;
+			}
+			host = host.substring(0, slashIdx).trim();
+		}
+		
+		int port = (portPref > 0) ? portPref : 1883;
+		int colonIdx = host.lastIndexOf(':');
+		if (colonIdx > 0 && host.indexOf(':') == colonIdx)
+		{
+			String portStr = host.substring(colonIdx + 1).trim();
+			try
+			{
+				port = Integer.parseInt(portStr);
+			}
+			catch (NumberFormatException ignored)
+			{
+			}
+			host = host.substring(0, colonIdx).trim();
+		}
+		if (host.isEmpty())
+		{
+			host = "localhost";
+		}
+		
+		return scheme + "://" + host + ":" + port + path;
+	}
+	
+	/**
+	 * Check whether the broker URI uses TLS (ssl:// or wss://).
+	 */
+	public static boolean isTlsBrokerUrl(String brokerUrl)
+	{
+		if (brokerUrl == null) { return false; }
+		String lower = brokerUrl.trim().toLowerCase();
+		return lower.startsWith("ssl://") || lower.startsWith("wss://");
+	}
 	
 	/**
 	 * Get preference int value
@@ -343,26 +422,42 @@ public class MqttPlugin
 		
 		if (key == null || JSON_PAYLOAD_ENABLED.equals(key))
 		{ mJsonPayloadEnabled = sharedPreferences.getBoolean(JSON_PAYLOAD_ENABLED, true); }
+		
+		if (key != null && (MQTT_PROTOCOL.equals(key)
+			|| MQTT_HOSTNAME.equals(key)
+			|| MQTT_PORT.equals(key)
+			|| MQTT_USERNAME.equals(key)
+			|| MQTT_PASSWORD.equals(key)
+			|| MQTT_CLIENTID.equals(key)
+			|| MTLS_ENABLED.equals(key)
+			|| MTLS_CERT_ALIAS.equals(key)))
+		{
+			new Thread(() -> {
+				closeClient();
+				publishData();
+			}).start();
+		}
 	}
 	
 	/**
 	 * Create a custom SSLSocketFactory using a hardware-backed client certificate
 	 * from the Android KeyChain while preserving the system trust store.
 	 *
-	 * @param alias KeyChain certificate alias
+	 * @param context Android Context
+	 * @param alias   KeyChain certificate alias
 	 * @return configured SSLSocketFactory
 	 * @throws Exception if key/cert retrieval or SSLContext initialization fails
 	 */
-	private SSLSocketFactory createMtlsSocketFactory(final String alias) throws Exception
+	public static SSLSocketFactory createMtlsSocketFactory(final Context context, final String alias) throws Exception
 	{
-		final PrivateKey privateKey = KeyChain.getPrivateKey(getApplicationContext(), alias);
-		final X509Certificate[] certChain = KeyChain.getCertificateChain(getApplicationContext(), alias);
+		final PrivateKey privateKey = KeyChain.getPrivateKey(context, alias);
+		final X509Certificate[] certChain = KeyChain.getCertificateChain(context, alias);
 		if (privateKey == null || certChain == null || certChain.length == 0)
 		{
 			throw new IllegalStateException("Unable to load client certificate or key for alias: " + alias);
 		}
 		
-		final X509KeyManager customKeyManager = new X509KeyManager()
+		final X509ExtendedKeyManager customKeyManager = new X509ExtendedKeyManager()
 		{
 			@Override
 			public String[] getClientAliases(String keyType, Principal[] issuers)
@@ -377,6 +472,12 @@ public class MqttPlugin
 			}
 			
 			@Override
+			public String chooseEngineClientAlias(String[] keyType, Principal[] issuers, SSLEngine engine)
+			{
+				return alias;
+			}
+			
+			@Override
 			public String[] getServerAliases(String keyType, Principal[] issuers)
 			{
 				return null;
@@ -384,6 +485,12 @@ public class MqttPlugin
 			
 			@Override
 			public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket)
+			{
+				return null;
+			}
+			
+			@Override
+			public String chooseEngineServerAlias(String keyType, Principal[] issuers, SSLEngine engine)
 			{
 				return null;
 			}
@@ -404,6 +511,11 @@ public class MqttPlugin
 		SSLContext sslContext = SSLContext.getInstance("TLS");
 		sslContext.init(new KeyManager[]{ customKeyManager }, null, null);
 		return sslContext.getSocketFactory();
+	}
+	
+	private SSLSocketFactory createMtlsSocketFactory(final String alias) throws Exception
+	{
+		return createMtlsSocketFactory(getApplicationContext(), alias);
 	}
 	
 	/**
@@ -574,19 +686,24 @@ public class MqttPlugin
 	 */
 	private void publishData()
 	{
-		// Nothing to be sent - finished!
-		if (valueMap.isEmpty()) { return; }
-		
-		// set URL
-		final String BROKER_URL = brokerProtocol + brokerHostName + ":" + brokerPortNumber;
-		
+		if (mIsPublishing) { return; }
+		mIsPublishing = true;
 		try
 		{
+			if (prefs == null)
+			{
+				prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
+				onSharedPreferenceChanged(prefs, null);
+			}
+			
+			final String BROKER_URL = buildBrokerUrl(brokerProtocol, brokerHostName, brokerPortNumber);
 			final MqttAsyncClient client = getOrCreateClient(BROKER_URL);
 			synchronized (clientLock)
 			{
-				if (!client.isConnected())
+				if (!client.isConnected() && !mIsConnecting)
 				{
+					mIsConnecting = true;
+					mLastConnectAttemptMs = System.currentTimeMillis();
 					Log.i("MQTT", "Connect: " + BROKER_URL);
 					final MqttConnectOptions options = new MqttConnectOptions();
 					options.setCleanSession(false);
@@ -595,14 +712,13 @@ public class MqttPlugin
 					if (mUsername != null && !mUsername.trim().equals(""))
 					{
 						options.setUserName(mUsername);
-						options.setPassword(mPassword.toCharArray());
+						options.setPassword((mPassword != null ? mPassword : "").toCharArray());
 					}
 					try
 					{
 						if (mMtlsEnabled
 							&& mMtlsCertAlias != null && !mMtlsCertAlias.trim().isEmpty()
-							&& brokerProtocol != null
-							&& (brokerProtocol.startsWith("ssl://") || brokerProtocol.startsWith("wss://")))
+							&& isTlsBrokerUrl(BROKER_URL))
 						{
 							options.setSocketFactory(createMtlsSocketFactory(mMtlsCertAlias.trim()));
 						}
@@ -612,17 +728,27 @@ public class MqttPlugin
 					{
 						Log.w("MQTT", "Connect failed; queueing messages in offline buffer", connectEx);
 					}
+					finally
+					{
+						mIsConnecting = false;
+					}
 				}
 			}
 			
+			if (valueMap.isEmpty()) { return; }
+			
+			mLastPublishMs = System.currentTimeMillis();
 			final int publishQos = Math.max(1, mQos);
+			final String prefix = (mqtt_prefix == null || mqtt_prefix.isEmpty())
+				? ""
+				: (mqtt_prefix.endsWith("/") ? mqtt_prefix : (mqtt_prefix + "/"));
 			synchronized (valueMap)
 			{
 				// loop through data items
 				for (Map.Entry<String, String> entry : valueMap.entrySet())
 				{
 					String key = entry.getKey();
-					String topic = mqtt_prefix + key;
+					String topic = prefix + key;
 					String rawValue = entry.getValue();
 					Long captureTimeObj = timestampMap.get(key);
 					long captureTimeMs = (captureTimeObj != null) ? captureTimeObj : System.currentTimeMillis();
@@ -634,11 +760,97 @@ public class MqttPlugin
 				}
 			}
 		}
-		catch (MqttException e)
+		catch (Throwable e)
 		{
 			Log.e("MQTT", "Publish", e);
 		}
+		finally
+		{
+			mIsPublishing = false;
+		}
+	}
+	
+	/**
+	 * Synchronous connection and publish test invoked from SettingsActivity.
+	 *
+	 * @param context Android Context
+	 * @return success summary message
+	 * @throws Exception if connection, TLS/mTLS setup, or test publish fails
+	 */
+	public static String runConnectionTest(Context context) throws Exception
+	{
+		SharedPreferences sp = PreferenceManager.getDefaultSharedPreferences(context);
+		String protocol = sp.getString(MQTT_PROTOCOL, context.getString(R.string.mqtt_prot_tcp));
+		String host = sp.getString(MQTT_HOSTNAME, "localhost");
+		int port = getPrefsInt(sp, MQTT_PORT, 1883);
+		String brokerUrl = buildBrokerUrl(protocol, host, port);
 		
+		String username = sp.getString(MQTT_USERNAME, "guest");
+		String password = sp.getString(MQTT_PASSWORD, "guest");
+		String baseClientId = sp.getString(MQTT_CLIENTID, context.getString(R.string.app_name))
+			.replaceAll("\\s+", "-");
+		if (baseClientId.isEmpty())
+		{
+			baseClientId = MqttClient.generateClientId();
+		}
+		String testClientId = baseClientId + "-test-" + (System.currentTimeMillis() % 10000);
+		
+		boolean mtlsEnabled = sp.getBoolean(MTLS_ENABLED, false);
+		String mtlsAlias = sp.getString(MTLS_CERT_ALIAS, null);
+		
+		String rawPrefix = sp.getString(MQTT_PREFIX, "car/");
+		String prefix = (rawPrefix == null || rawPrefix.trim().isEmpty())
+			? "car/"
+			: (rawPrefix.trim().endsWith("/") ? rawPrefix.trim() : (rawPrefix.trim() + "/"));
+		String testTopic = prefix + "test";
+		
+		JSONObject json = new JSONObject();
+		json.put("ts", System.currentTimeMillis());
+		json.put("val", "connection_test");
+		String payload = json.toString();
+		
+		MqttDefaultFilePersistence persistence =
+			new MqttDefaultFilePersistence(context.getFilesDir().getAbsolutePath());
+		MqttAsyncClient testClient = new MqttAsyncClient(brokerUrl, testClientId, persistence);
+		try
+		{
+			MqttConnectOptions options = new MqttConnectOptions();
+			options.setCleanSession(true);
+			options.setAutomaticReconnect(false);
+			options.setConnectionTimeout(15);
+			if (username != null && !username.trim().isEmpty())
+			{
+				options.setUserName(username.trim());
+				options.setPassword((password != null ? password : "").toCharArray());
+			}
+			if (mtlsEnabled && mtlsAlias != null && !mtlsAlias.trim().isEmpty() && isTlsBrokerUrl(brokerUrl))
+			{
+				options.setSocketFactory(createMtlsSocketFactory(context, mtlsAlias.trim()));
+			}
+			
+			testClient.connect(options).waitForCompletion(15000);
+			testClient.publish(testTopic, payload.getBytes(), 1, false).waitForCompletion(10000);
+			try
+			{
+				testClient.disconnect().waitForCompletion(3000);
+			}
+			catch (Exception ignored)
+			{
+			}
+			return "SUCCESS! Connected and published to " + brokerUrl
+				+ "\nTopic: " + testTopic
+				+ "\nPayload: " + payload;
+		}
+		finally
+		{
+			try
+			{
+				testClient.close();
+			}
+			catch (Exception ignored)
+			{
+			}
+		}
 	}
 	
 	/**
@@ -671,6 +883,15 @@ public class MqttPlugin
 	public void onDataListUpdate(String csvString)
 	{
 		if (csvString == null) { return; }
+		long now = System.currentTimeMillis();
+		if (prefs == null)
+		{
+			prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
+		}
+		boolean publishAll = (prefs != null)
+			? prefs.getBoolean(PUBLISH_ALL_ITEMS, true)
+			: mPublishAllItems;
+		mPublishAllItems = publishAll;
 		// append unknown items to list of known items
 		//noinspection SynchronizeOnNonFinalField
 		synchronized (mKnownItems)
@@ -678,20 +899,27 @@ public class MqttPlugin
 			for (String csvLine : csvString.split("\n"))
 			{
 				String[] fields = csvLine.split(";");
-				if (fields.length > 0)
+				if (fields.length > 0 && !fields[0].isEmpty())
 				{
 					mKnownItems.add(fields[0]);
+					if (fields.length > 2 && !fields[2].isEmpty()
+						&& (publishAll || (mSelectedItems != null && mSelectedItems.contains(fields[0]))))
+					{
+						synchronized (valueMap)
+						{
+							valueMap.put(fields[0], fields[2]);
+							timestampMap.put(fields[0], now);
+						}
+					}
 				}
 			}
 			// store known items as preference
-			prefs.edit().putStringSet(ITEMS_KNOWN, mKnownItems).apply();
+			if (prefs != null)
+			{
+				prefs.edit().putStringSet(ITEMS_KNOWN, mKnownItems).apply();
+			}
 		}
-		// clear the map of received values
-		synchronized (valueMap)
-		{
-			valueMap.clear();
-			timestampMap.clear();
-		}
+		triggerLazyConnectAndPublish();
 	}
 	
 	/**
@@ -704,17 +932,47 @@ public class MqttPlugin
 	public void onDataUpdate(String key, String value)
 	{
 		long captureTimeMs = System.currentTimeMillis();
+		if (prefs == null)
+		{
+			prefs = PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
+		}
 		boolean publishAll = (prefs != null)
 			? prefs.getBoolean(PUBLISH_ALL_ITEMS, true)
 			: mPublishAllItems;
+		mPublishAllItems = publishAll;
 		synchronized (valueMap)
 		{
 			// add value if it is to be published ...
-			if (publishAll || mSelectedItems.contains(key))
+			if (publishAll || (mSelectedItems != null && mSelectedItems.contains(key)))
 			{
 				valueMap.put(key, value);
 				timestampMap.put(key, captureTimeMs);
 			}
+		}
+		triggerLazyConnectAndPublish();
+	}
+	
+	/**
+	 * Lazily ensure the MQTT client connects and periodically flushes data when updates arrive.
+	 */
+	private void triggerLazyConnectAndPublish()
+	{
+		long now = System.currentTimeMillis();
+		boolean disconnected = (mClient == null || (!mClient.isConnected() && !mIsConnecting));
+		boolean connectDue = disconnected && (now - mLastConnectAttemptMs >= 5000L);
+		boolean publishDue = !mIsPublishing
+			&& (mLastPublishMs == 0L || (now - mLastPublishMs >= Math.max(1, update_period) * 1000L));
+		if (connectDue || publishDue)
+		{
+			if (connectDue)
+			{
+				mLastConnectAttemptMs = now;
+			}
+			if (publishDue)
+			{
+				mLastPublishMs = now;
+			}
+			new Thread(this::publishData).start();
 		}
 	}
 }

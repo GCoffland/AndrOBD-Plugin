@@ -1,6 +1,7 @@
 package com.fr3ts0n.androbd.plugin.mqtt;
 
 
+import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.Insets;
 import android.os.Build;
@@ -13,6 +14,7 @@ import android.preference.PreferenceManager;
 import android.security.KeyChain;
 import android.view.View;
 import android.view.WindowInsets;
+import android.widget.Toast;
 
 import java.util.Arrays;
 import java.util.Comparator;
@@ -24,10 +26,70 @@ public class SettingsActivity extends PreferenceActivity
         super.onCreate(savedInstanceState);
         addPreferencesFromResource(R.xml.settings);
         setupEdgeToEdgeInsets();
+        // initialize test connection button
+        initTestConnectionButton();
         // initialize data item selection
         initItemSelection();
         // initialize mTLS client certificate alias selection
         initMtlsCertSelection();
+    }
+
+    /**
+     * Initialize the "Test MQTT Connection" preference button at the top of Settings.
+     */
+    void initTestConnectionButton()
+    {
+        final Preference testPref = findPreference(MqttPlugin.TEST_CONNECTION);
+        if (testPref == null)
+        {
+            return;
+        }
+
+        testPref.setOnPreferenceClickListener(preference -> {
+            Toast.makeText(SettingsActivity.this, "Connecting to MQTT broker...", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                String dialogTitle;
+                String dialogMessage;
+                try
+                {
+                    dialogTitle = "MQTT Connection Test";
+                    dialogMessage = MqttPlugin.runConnectionTest(getApplicationContext());
+                }
+                catch (Throwable t)
+                {
+                    dialogTitle = "MQTT Connection Failed";
+                    StringBuilder sb = new StringBuilder();
+                    sb.append(t.toString());
+                    Throwable cause = t.getCause();
+                    int depth = 0;
+                    while (cause != null && depth < 6)
+                    {
+                        sb.append("\n\nCaused by:\n").append(cause.toString());
+                        if (cause.getCause() == cause)
+                        {
+                            break;
+                        }
+                        cause = cause.getCause();
+                        depth++;
+                    }
+                    dialogMessage = sb.toString();
+                }
+
+                final String finalTitle = dialogTitle;
+                final String finalMessage = dialogMessage;
+                runOnUiThread(() -> {
+                    if (!isFinishing())
+                    {
+                        new AlertDialog.Builder(SettingsActivity.this)
+                            .setTitle(finalTitle)
+                            .setMessage(finalMessage)
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show();
+                    }
+                });
+            }).start();
+            return true;
+        });
     }
 
     /**
